@@ -1,0 +1,12 @@
+numpy>=1.26
+pandas>=2.0
+pyarrow>=14.0          # parquet engine -- pandas needs this to read/write .parquet
+scikit-learn>=1.4
+matplotlib>=3.8
+lightgbm>=4.0
+
+# needed only for the real-data path (see REAL_DATA.md)
+# xarray>=2024.1
+# netCDF4>=1.6
+# geopandas>=1.0
+# duckdb>=1.0
