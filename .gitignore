@@ -1,0 +1,20 @@
+# Raw data: 1 GB SQLite + weather pulls. Never commit.
+data/raw/
+data/meta/
+data/synthetic/
+
+# Keep the figures and reports the README links to; ignore nothing else here.
+outputs/*
+!outputs/reliability.png
+!outputs/threshold.png
+!outputs/results.csv
+!outputs/circuit_thresholds.csv
+!outputs/circuit_raw_vs_calibrated.csv
+!outputs/fpa_fod_profile.txt
+
+__pycache__/
+*.pyc
+.venv/
+venv/
+.DS_Store
+.ipynb_checkpoints/

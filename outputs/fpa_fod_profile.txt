@@ -1,0 +1,130 @@
+FPA-FOD 7th edition (RDS-2013-0009.7) -- Oahu data quality profile
+======================================================================
+database rows (national): 2,661,383
+columns: 39
+
+1. REPORTING COMPLETENESS BY YEAR -- Hawaii vs national
+----------------------------------------------------------------------
+           national  hawaii  HI_pct
+FIRE_YEAR                          
+2000          96507      15   0.016
+2001          87066     566   0.650
+2002          76196     580   0.761
+2003          68367     955   1.397
+2004          69414     689   0.993
+2005          92992    1248   1.342
+2006         118079     794   0.672
+2007          98966     966   0.976
+2008          88422     771   0.872
+2009          81477     820   1.006
+2010          85624     987   1.153
+2011          99204     602   0.607
+2012          74479     797   1.070
+2013          67059     666   0.993
+2014          70997     501   0.706
+2015          78272     585   0.747
+2016          82793     628   0.759
+2017          83030     718   0.865
+2018          81733     634   0.776
+2019          64712     874   1.351
+2020          74530     924   1.240
+2021          77142      17   0.022
+2022          97437      23   0.024
+2023          87084      11   0.013
+2024          87708      11   0.013
+
+FINDING: Hawaii reporting collapses after 2020 (1.24% of national in
+2020 -> 0.02% in 2021). National reporting is stable, so this is a
+Hawaii reporting gap, not a quiet fire period. Study period ends 2020.
+
+2. REPORTING AGENCY, before and after the gap
+----------------------------------------------------------------------
+        era     ag     n
+a 2003-2020 ST/C&L 13998
+a 2003-2020     IA    86
+a 2003-2020    NPS    61
+a 2003-2020    FWS     9
+a 2003-2020    DOD     5
+b 2021-2024 ST/C&L    28
+b 2021-2024    NPS    12
+b 2021-2024     IA    12
+b 2021-2024    FWS    10
+
+State/County & Local filed 13,998 records 2003-2020 and 28 after.
+
+3. ISLAND COUNTS, 2003-2020
+----------------------------------------------------------------------
+  oahu       8,541 fires | median   444/yr | range 230-917
+  maui       1,505 fires | median    54/yr | range 18-196
+  hawaii     2,307 fires | median   132/yr | range 14-192
+  kauai      1,673 fires | median    90/yr | range 5-180
+
+4. OAHU COORDINATE PRECISION
+----------------------------------------------------------------------
+  records                 8,541
+  unique coordinates      5,415
+  share repeating a coord 49.9%
+  worst single coordinate 35 fires
+  top-10 coords hold      3.2% of records
+
+  decimal places in LATITUDE:
+      3 ->      2
+      4 ->     42
+      5 ->    349
+      6 ->  3,193
+      7 ->  4,954
+      8 ->      1
+
+  Half of Oahu records share a coordinate with another record, but the
+  worst single point holds only 35 fires and the top 10 hold 3.2%. So
+  this is widespread low-precision rounding, not a few centroid sinks.
+  At 1 km the effect is tolerable; it would not be at 100 m.
+
+5. CAUSE COMPLETENESS -- Oahu 2003-2020
+----------------------------------------------------------------------
+NWCG_GENERAL_CAUSE
+Missing data/not specified/undetermined    99.9 %
+Arson/incendiarism                          0.0 %
+Equipment and vehicle use                   0.0 %
+Railroad operations and maintenance         0.0 %
+Recreation and ceremony                     0.0 %
+Natural                                     0.0 %
+
+6. LAND MASK
+----------------------------------------------------------------------
+  fires inside approximate Oahu coastline: 8,356 of 8,541 (97.8%)
+  Mask yields ~1,895 km2 against Oahu's true ~1,545 km2: it cuts across
+  Pearl Harbor and Kaneohe Bay rather than tracing them, so it is ~23%
+  generous and deflates the base rate accordingly. Replace with a
+  Hawaii Statewide GIS coastline for production.
+
+7. DATE ENCODING
+----------------------------------------------------------------------
+  DISCOVERY_DATE is a JULIAN DAY NUMBER (2448655.5 = 1992-02-03), not a
+  date string. Parsing it as a string yields garbage silently. The
+  conversion is asserted against FIRE_YEAR and DISCOVERY_DOY: 100% match
+  on all 15,553 Hawaii rows.
+
+8. CAUSE COMPLETENESS IS A STATEWIDE GAP, AND IT IS AGENCY-DRIVEN
+----------------------------------------------------------------------
+  oahu     n= 8,541  missing cause  99.9%
+  maui     n= 1,505  missing cause  99.3%
+  hawaii   n= 2,307  missing cause  97.5%
+  kauai    n= 1,673  missing cause  99.5%
+
+  Oahu, share of records with cause MISSING, by reporting agency:
+    DOD       100.0%   (n=5)
+    FWS         0.0%   (n=3)
+    IA        100.0%   (n=19)
+    NPS         0.0%   (n=2)
+    ST/C&L    100.0%   (n=8,512)
+
+  ST/C&L (Hawaii state/county/local) files ~98% of Oahu records and
+  records a cause on essentially none of them. Federal agencies (NPS,
+  FWS) record cause on 100% of theirs but file very few.
+
+  CONSEQUENCE FOR A UTILITY: powerline-associated ignitions cannot be
+  distinguished from any other kind in the federal record for Hawaii.
+  Cause is unusable as a model feature, and the question a utility most
+  needs answered -- which ignitions involved our equipment -- cannot be
+  answered from this source at all.
