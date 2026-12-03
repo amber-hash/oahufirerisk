@@ -152,15 +152,36 @@ def label_panel(panel, fires):
     positive. We are modelling "does an ignition occur here today", not how
     many -- which keeps the target a clean Bernoulli.
     """
-    f = fires.loc[fires.cell_id >= 0, ["cell_id", "DISCOVERY_DATE"]].copy()
-    f["date"] = pd.to_datetime(f["DISCOVERY_DATE"]).dt.normalize()
+    # Prefer an already-parsed 'date' column. In the REAL FPA-FOD database
+    # DISCOVERY_DATE is a Julian day number, so re-parsing it here as a
+    # datetime silently yields 1970-era garbage and nothing ever matches --
+    # which presents as "0 positives" rather than as an error.
+    # src.islands.load_fires does the Julian conversion and checks it.
+    f = fires.loc[fires.cell_id >= 0].copy()
+    if "date" in f.columns:
+        f["date"] = pd.to_datetime(f["date"]).dt.normalize()
+    else:
+        f["date"] = pd.to_datetime(f["DISCOVERY_DATE"]).dt.normalize()
     f = f[["cell_id", "date"]].drop_duplicates()
     f["y"] = 1
 
     panel = panel.copy()
     panel["date"] = pd.to_datetime(panel["date"]).dt.normalize()
+    # Align datetime resolution; a us/ns mismatch makes the merge silently
+    # match nothing.
+    f["date"] = f["date"].astype(panel["date"].dtype)
+
     panel = panel.merge(f, on=["cell_id", "date"], how="left")
     panel["y"] = panel["y"].fillna(0).astype("int8")
+
+    matched = int(panel["y"].sum())
+    if len(f) and matched == 0:
+        raise ValueError(
+            f"Labelling matched 0 of {len(f):,} fire cell-days. Check that the "
+            f"fire dates and panel dates are the same type and in range "
+            f"(fires {f.date.min()} to {f.date.max()}, "
+            f"panel {panel.date.min()} to {panel.date.max()})."
+        )
     return panel
 
 
@@ -228,3 +249,78 @@ def add_vpd(df, tmax_col="tmax", vp_col="vp"):
     df = df.copy()
     df["vpd"] = (svp - df[vp_col]).clip(lower=0)
     return df
+
+
+# ---------------------------------------------------------------------------
+# Spatial climatology
+# ---------------------------------------------------------------------------
+
+def add_spatial_climatology(panel, fires, cells, train_years,
+                            strength=5.0, n_neighbours=8):
+    """
+    Per-cell historical ignition rate, learned from TRAINING YEARS ONLY.
+
+    Why this is necessary
+    ---------------------
+    Oahu's ignitions are overwhelmingly human-caused and overwhelmingly
+    spatial: 64% of cells never burn, while the top 5% carry 57% of all
+    ignitions. Weather alone cannot express that. Worse, the weather here is
+    9 km reanalysis, so every one of the ~76 cells inside a weather box shares
+    an identical series -- the model is structurally unable to tell a roadside
+    hotspot from the ridge next to it.
+
+    This feature supplies the missing axis: where do ignitions actually happen.
+
+    Why it is not leakage
+    ---------------------
+    Counts come only from `train_years`. Calibration and test years contribute
+    nothing. This is the same information an operator has on day one -- a map
+    of where fires have historically started -- not information from the future.
+
+    Smoothing
+    ---------
+    A cell with zero recorded fires is not a cell with zero risk, so raw counts
+    would hand out absolute zeros. An empirical-Bayes shrink pulls each cell
+    toward the island-wide rate in proportion to how little evidence it has:
+
+        rate = (count + strength * prior) / (days + strength)
+
+    A neighbourhood average over the nearest cells is added as a second
+    feature, so a quiet cell beside a busy one still inherits some risk.
+    """
+    from scipy.spatial import cKDTree
+
+    f = fires.loc[fires.cell_id >= 0].copy()
+    if "date" in f.columns:
+        f["date"] = pd.to_datetime(f["date"])
+    else:
+        f["date"] = pd.to_datetime(f["DISCOVERY_DATE"])
+
+    tr = f[f["date"].dt.year.isin(list(train_years))]
+    n_days = tr["date"].dt.normalize().nunique() or 1
+
+    counts = (tr.groupby("cell_id").size()
+              .reindex(cells.cell_id.values, fill_value=0).astype(float))
+    prior = counts.sum() / (len(cells) * n_days)          # island-wide rate
+
+    rate = (counts + strength * prior * n_days) / (n_days + strength * n_days)
+
+    # Neighbourhood mean, which lets quiet cells borrow from busy neighbours
+    xy = np.column_stack([
+        cells.lon.values * np.cos(np.deg2rad(cells.lat.values.mean())),
+        cells.lat.values,
+    ])
+    tree = cKDTree(xy)
+    _, idx = tree.query(xy, k=min(n_neighbours + 1, len(cells)))
+    nbr = rate.values[idx].mean(axis=1)
+
+    clim = pd.DataFrame({
+        "cell_id": cells.cell_id.values,
+        "cell_rate_log": np.log(rate.values + 1e-9),
+        "nbr_rate_log": np.log(nbr + 1e-9),
+    })
+
+    out = panel.merge(clim, on="cell_id", how="left")
+    out["cell_rate_log"] = out["cell_rate_log"].astype("float32")
+    out["nbr_rate_log"] = out["nbr_rate_log"].astype("float32")
+    return out

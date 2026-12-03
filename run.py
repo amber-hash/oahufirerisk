@@ -15,7 +15,8 @@ import numpy as np
 import pandas as pd
 
 from src.panel import (
-    PanelSpec, add_dryness_features, add_vpd, assign_cells,
+    PanelSpec, add_dryness_features, add_spatial_climatology, add_vpd,
+    assign_cells,
     downsample_negatives, label_panel, load_fpa_fod_maui,
 )
 from src.model import headline_figure, run_experiment
@@ -40,6 +41,11 @@ SPLITS = {
 # cells and silently vanish. The synthetic generator uses 2 km for speed; the
 # real pipeline uses 1 km.
 GRID_KM = {"synthetic": 2.0, "real": 1.0}
+
+# The bounding box used to BIN fires must be the same one used to BUILD the
+# grid, or cell_ids do not line up and every fire lands outside. The
+# synthetic generator uses the Maui box; the real path uses Oahu.
+ISLAND = "oahu"
 
 OUT = Path("outputs")
 
@@ -87,15 +93,20 @@ def load_real(island="oahu"):
     cells = pd.read_parquet(cells_p)
     wx = pd.read_parquet(wx_p)
 
-    # Expand the coarse weather points out to the 1 km cells. Every cell
-    # inside one ERA5-Land box gets identical weather -- that is the
-    # documented resolution limitation, made explicit here rather than hidden.
-    weather = cells[["cell_id", "point_id"]].merge(wx, on="point_id", how="left")
-    weather["date"] = pd.to_datetime(weather["date"]).dt.normalize()
+    # Return weather at POINT level, NOT expanded to cells.
+    #
+    # Every cell inside one ERA5-Land box shares an identical weather series,
+    # so there are only 25 distinct series behind 1,895 cells. Expanding first
+    # would mean computing the same rolling windows 76x over and carrying a
+    # 12.5M-row float table through feature engineering. Features are computed
+    # on the 25 series (164k rows) and broadcast afterwards.
+    wx = wx.rename(columns={"date": "date"})
+    wx["date"] = pd.to_datetime(wx["date"]).dt.normalize()
 
-    if "elevation" in weather.columns:
-        elev = weather.groupby("cell_id")["elevation"].first()
-        cells = cells.merge(elev.rename("elevation"), on="cell_id", how="left")
+    if "elevation" in wx.columns:
+        elev = wx.groupby("point_id")["elevation"].first()
+        cells = cells.merge(elev.rename("elevation"), on="point_id", how="left")
+    weather = wx
 
     fires = load_fires(db[0], island=island, year_start=2003, year_end=2020)
     return cells, weather, fires
@@ -117,7 +128,10 @@ def main(source="synthetic"):
           f"| {len(fires):,} fire records")
 
     print("[2/6] binning fires to grid ...")
-    fires = assign_cells(fires, cells, grid_km=GRID_KM[source])
+    from src.panel import MAUI_BBOX
+    from src.islands import ISLANDS
+    bbox = MAUI_BBOX if source == "synthetic" else ISLANDS[ISLAND]
+    fires = assign_cells(fires, cells, bbox=bbox, grid_km=GRID_KM[source])
     land = set(cells.cell_id)
     lost = int((fires.cell_id < 0).sum())
     unmatched = int((~fires.cell_id.isin(land)).sum())
@@ -127,8 +141,34 @@ def main(source="synthetic"):
               "Check that GRID_KM matches how the grid was built.")
 
     print("[3/6] features ...")
-    panel = add_vpd(add_dryness_features(weather))
-    panel = panel.merge(cells[["cell_id", "elevation"]], on="cell_id", how="left")
+    if source == "synthetic":
+        panel = add_vpd(add_dryness_features(weather))
+        panel = panel.merge(cells[["cell_id", "elevation"]],
+                            on="cell_id", how="left")
+    else:
+        # Rolling windows on 25 weather series, not 1,895 copies of them.
+        wx = add_dryness_features(weather.rename(columns={"point_id": "cell_id"}))
+        wx = wx.rename(columns={"cell_id": "point_id"})
+        feat_cols = [c for c in wx.columns if c not in ("point_id", "date",
+                                                        "elevation")]
+        print(f"      {len(wx):,} weather rows -> broadcasting to "
+              f"{len(cells):,} cells")
+        dates = wx["date"].drop_duplicates().sort_values()
+        panel = pd.MultiIndex.from_product(
+            [cells.cell_id.values, dates.values], names=["cell_id", "date"]
+        ).to_frame(index=False)
+        panel = panel.merge(cells[["cell_id", "point_id", "elevation"]],
+                            on="cell_id", how="left")
+        panel = panel.merge(wx[["point_id", "date"] + feat_cols],
+                            on=["point_id", "date"], how="left")
+        for c in feat_cols:
+            panel[c] = panel[c].astype("float32")
+
+    # Where ignitions historically happen, learned from TRAIN YEARS ONLY.
+    # Without this the model has no spatial axis at all: inside one 9 km
+    # weather box every cell shares an identical series, so a roadside
+    # hotspot and the ridge beside it look the same.
+    panel = add_spatial_climatology(panel, fires, cells, train_years)
 
     print("[4/6] labelling ...")
     panel = label_panel(panel, fires)
@@ -172,7 +212,10 @@ def main(source="synthetic"):
               f"| best model captures {best / oracle_bss * 100:.0f}% of it")
 
     results.to_csv(OUT / "results.csv", index=False)
-    fig = headline_figure(y_test, preds, out_path=OUT / "reliability.png")
+    auc_val = float(results.loc[results.model == "gbm + prior", "auc"].iloc[0]) \
+        if "auc" in results.columns else None
+    fig = headline_figure(y_test, preds, out_path=OUT / "reliability.png",
+                          auc=auc_val)
 
     pd.set_option("display.width", 120)
     print()
@@ -187,7 +230,7 @@ def main(source="synthetic"):
     print(f"\nwrote {OUT/'results.csv'}, {fig},")
     print(f"      {OUT/'circuit_thresholds.csv'}, {OUT/'threshold.png'}")
 
-    resume_numbers(results, circ, panel, info)
+    resume_numbers(results, circ, panel, info, source)
     return results, preds, y_test
 
 
@@ -227,7 +270,7 @@ def circuit_report(test, cells, preds, results, out):
             "circuit_days": cd}
 
 
-def resume_numbers(results, circ, panel, info):
+def resume_numbers(results, circ, panel, info, source='real'):
     """Every figure the resume bullets need, printed in one block."""
     g = results[results.model == "gbm raw"].iloc[0]
     best = results[results.model == "gbm + prior"].iloc[0]
@@ -251,6 +294,12 @@ def resume_numbers(results, circ, panel, info):
     if "pct_of_achievable" in results.columns:
         print(f"  % of achievable skill         {best.pct_of_achievable:>13.0f}%")
     print()
+    if "auc" in results.columns:
+        print(f"  AUC (identical before/after)  {best.auc:>14.3f}")
+        print(f"  lift, top 1% of cell-days     {best.lift_top1pct:>13.1f}x")
+        print(f"  PR-AUC vs base rate           "
+              f"{best.pr_auc / best.base_rate:>13.1f}x")
+        print()
     print(f"  circuit-day risk, median      {prof[50]:>14.1%}")
     print(f"  circuit-day risk, p99.9       {prof[99.9]:>14.1%}")
     print(f"  uncorrected would flag        "
@@ -258,7 +307,10 @@ def resume_numbers(results, circ, panel, info):
     print(f"  calibrated flags              "
           f"{cmp_.loc['calibrated', 'days/yr over 20%']:>13.1f} days/yr over 20%")
     print("=" * 62)
-    print("  NOTE: synthetic data. All figures change with real FPA-FOD.")
+    if source == "synthetic":
+        print("  NOTE: SYNTHETIC data. Every figure changes with real FPA-FOD.")
+    else:
+        print("  Real FPA-FOD + Open-Meteo. Oahu, 2003-2020.")
     print("=" * 62)
 
 
