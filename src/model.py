@@ -21,11 +21,31 @@ from src.calibration import (
     prior_correction_offset,
 )
 
-FEATURES = [
-    "prcp", "tmax", "tmin", "vpd", "srad",
+# The synthetic generator mimics Daymet, which carries vapour pressure but no
+# wind. The real Open-Meteo pull carries wind and gusts but no vapour
+# pressure, using et0 (reference evapotranspiration) as the atmospheric-demand
+# term instead -- it folds temperature, humidity, radiation and wind into one
+# number and is a stronger fire-weather variable than VPD alone.
+#
+# Wind is the headline addition: this project documented its absence as the
+# single largest gap, and the real path closes it.
+SHARED_FEATURES = [
+    "prcp", "tmax", "tmin", "srad",
     "precip_30d", "precip_60d", "precip_90d", "days_since_rain",
     "elevation", "doy_sin", "doy_cos",
 ]
+SPATIAL = ["cell_rate_log", "nbr_rate_log"]
+SYNTHETIC_EXTRA = ["vpd"]
+REAL_EXTRA = ["tmean", "wind_max", "gust_max", "et0"]
+
+FEATURES = SHARED_FEATURES + SYNTHETIC_EXTRA      # default: synthetic path
+
+
+def features_for(df):
+    """Use whichever of the two feature sets this frame actually carries."""
+    cols = set(df.columns)
+    extra = [c for c in SPATIAL + SYNTHETIC_EXTRA + REAL_EXTRA if c in cols]
+    return [c for c in SHARED_FEATURES if c in cols] + extra
 
 
 def add_seasonality(df):
@@ -76,6 +96,9 @@ def run_experiment(sample, full_eval, sampling_info,
     sample = add_seasonality(sample)
     full_eval = add_seasonality(full_eval)
 
+    feats = features_for(sample)
+    print(f"      {len(feats)} features: {', '.join(feats)}")
+
     yr = lambda d: pd.to_datetime(d["date"]).dt.year
 
     train = sample[yr(sample).isin(train_years)]
@@ -89,13 +112,26 @@ def run_experiment(sample, full_eval, sampling_info,
     preds, rows = {}, []
 
     def score(name, y, p):
+        # DISCRIMINATION (auc, pr_auc, lift) and CALIBRATION (bss, ece) are
+        # different properties and a model needs both. Prior correction is
+        # monotonic, so it leaves auc/pr_auc/lift untouched while changing
+        # bss/ece completely -- which is precisely the point: two rows here
+        # can share an identical AUC while one is deployable and the other
+        # would de-energize circuits ten times too often.
+        from sklearn.metrics import average_precision_score, roc_auc_score
+        y = np.asarray(y)
+        k = max(int(0.01 * len(p)), 1)
+        top = np.argsort(-np.asarray(p))[:k]
         rows.append({
             "model": name,
-            "brier": brier_score(y, p),
             "bss": brier_skill_score(y, p),
             "ece": expected_calibration_error(y, p),
+            "auc": roc_auc_score(y, p) if 0 < y.mean() < 1 else float("nan"),
+            "pr_auc": average_precision_score(y, p) if y.sum() else float("nan"),
+            "lift_top1pct": float(y[top].mean() / y.mean()) if y.mean() else float("nan"),
             "mean_pred": float(np.mean(p)),
             "base_rate": float(np.mean(y)),
+            "brier": brier_score(y, p),
         })
 
     y_test = test["y"].to_numpy()
@@ -106,15 +142,15 @@ def run_experiment(sample, full_eval, sampling_info,
           np.full(len(test), sampling_info["true_base_rate"]))
 
     # Logistic, prior-corrected
-    lm = fit_logistic(train)
+    lm = fit_logistic(train, features=feats)
     p = apply_prior_correction(predict_logistic(lm, test), offset)
     preds["logistic + prior"] = p
     score("logistic + prior", y_test, p)
 
     # GBM, three stages
-    gbm = fit_gbm(train)
+    gbm = fit_gbm(train, features=feats)
 
-    p_raw = gbm.predict_proba(test[FEATURES])[:, 1]
+    p_raw = gbm.predict_proba(test[feats])[:, 1]
     preds["gbm raw"] = p_raw
     score("gbm raw", y_test, p_raw)
 
@@ -126,7 +162,7 @@ def run_experiment(sample, full_eval, sampling_info,
     # Fitting on un-downsampled data is what makes this honest -- isotonic on a
     # downsampled set would just re-learn the wrong prevalence.
     p_cal_in = apply_prior_correction(
-        gbm.predict_proba(calib[FEATURES])[:, 1], offset
+        gbm.predict_proba(calib[feats])[:, 1], offset
     )
     iso = IsotonicRegression(out_of_bounds="clip").fit(p_cal_in, calib["y"])
     p_iso = iso.predict(p_pri)
@@ -136,7 +172,7 @@ def run_experiment(sample, full_eval, sampling_info,
     return pd.DataFrame(rows), preds
 
 
-def headline_figure(y_test, preds, out_path="reliability.png"):
+def headline_figure(y_test, preds, out_path="reliability.png", auc=None):
     """The one figure that goes at the top of the README."""
     import matplotlib.pyplot as plt
     from src.calibration import plot_reliability
@@ -161,6 +197,17 @@ def headline_figure(y_test, preds, out_path="reliability.png"):
     ax.set_title("Points below the dashed line = over-confident", fontsize=11)
     fig.suptitle("Reliability of predicted ignition probability",
                  fontsize=13, y=0.97)
+
+    # The whole argument in one annotation: prior correction is monotonic, so
+    # every curve here has the SAME AUC. Discrimination cannot tell them
+    # apart; only calibration can.
+    if auc is not None:
+        ax.text(0.98, 0.03,
+                f"All three curves share AUC = {auc:.3f}\n"
+                f"ranking is identical; only the scale differs",
+                transform=ax.transAxes, ha="right", va="bottom", fontsize=9,
+                bbox=dict(boxstyle="round,pad=0.4", fc="white", ec="grey",
+                          alpha=0.9))
     ax.legend(loc="upper left", fontsize=9, framealpha=0.9)
     fig.tight_layout()
     fig.savefig(out_path, dpi=150)

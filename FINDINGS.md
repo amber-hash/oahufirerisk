@@ -120,3 +120,61 @@ territory. Modelling Oʻahu.
   windward sides differ enormously over a few kilometres, this cannot resolve
   the gradient that most controls fire risk. Quantifying its cost is the next
   experiment.
+
+---
+
+## 7. Ignition on Oʻahu is spatial before it is meteorological
+
+The first real-data run, using weather features alone, scored **BSS ≈ 0** — no
+better than predicting the island-wide average every day. The cause was not a
+bug:
+
+| | |
+|---|---|
+| cells that never record an ignition | **64%** (1,204 of 1,895) |
+| share of ignitions in the top 1% of cells | 22% |
+| share in the top 5% | **57%** |
+| share in the top 10% | 76% |
+| most ignitions in a single 1 km cell | 221 |
+| seasonal peak-to-trough (monthly) | 4.5× |
+
+The spatial signal dwarfs the temporal one, and the model had almost no
+spatial features. Because the weather is 9 km reanalysis, all ~76 cells inside
+one box share an identical daily series — the model was structurally unable to
+distinguish a roadside hotspot from the ridge beside it.
+
+Adding a per-cell historical ignition rate (empirical-Bayes smoothed, computed
+from **training years only**, with a nearest-neighbour average so quiet cells
+inherit from busy ones) moved BSS from −0.0002 to +0.0018 and lifted AUC to
+0.903.
+
+**Why this is the headline recommendation.** Hawaii's ignitions are
+overwhelmingly human-caused, so *where people are* outweighs *what the weather
+is doing*. Combined with finding #2 — that cause is missing on 99.9% of
+records — the implication for a utility is direct:
+
+> The variable that would most improve this model is not better weather data.
+> It is knowing **which ignitions involved utility equipment, and where**, and
+> that information exists only in internal outage and equipment-failure
+> records.
+
+## 8. What the model achieves, and what the metrics mean
+
+Final test-period results (2017–2020, 2.77M cell-days, 1,623 ignitions):
+
+| metric | value | reading |
+|---|---|---|
+| AUC | 0.903 | orders days well |
+| lift, top 1% of cell-days | 15.1× | real concentration of risk |
+| PR-AUC vs base rate | 10.1× | real precision above chance |
+| ECE | 1.3e-04 | probabilities on the right scale (base rate 6.2e-04) |
+| BSS | +0.0018 | small in absolute terms, see below |
+
+**The uncorrected model has the identical AUC of 0.903** — prior correction is
+monotonic and cannot reorder anything — yet scores BSS −0.813 and would
+de-energize a circuit 260 days a year instead of 27.
+
+A small BSS at a 6.2e-04 base rate is expected: the Brier score is dominated by
+irreducible variance when 99.94% of outcomes are zero. Model capacity was ruled
+out as the cause — raising it made things worse (0.0018 → 0.0005 → 0.0004 at
+150 → 400 → 800 trees).
