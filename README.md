@@ -8,72 +8,121 @@ an afterthought.
 ![reliability](outputs/reliability.png)
 
 ---
+> **Real data.** FPA-FOD ignitions + Open-Meteo weather, Oʻahu, 2003–2020:
+> **12.5M cell-days, 7,751 ignitions**, base rate 6.2e-04. A synthetic path
+> with known ground truth is retained for testing (`--source synthetic`).
 
 ## Why this problem is worth doing properly
 
 A utility can de-energize a power line when wildfire risk is high. That
 decision has real costs on both sides: people on medical equipment, closed
-businesses, and no air conditioning if you cut power; catastrophic fire if you
+businesses, no air conditioning if you cut power; catastrophic fire if you
 don't. Choosing well requires knowing whether today's risk is 1-in-100 or
 1-in-10,000.
 
-Both of those are "low risk." Only one justifies cutting power to thousands of
-homes.
+Both are "low risk." Only one justifies cutting power to thousands of homes.
 
-So the model's job is not to rank days. It is to produce a **number that is
-correct on its own scale**, because that number gets multiplied by costs and
-compared against a threshold. A model that ranks perfectly and whose
-probabilities are wrong by 16× is not a slightly worse model — it is unusable
-for the only decision it exists to support.
+So the model's job is not to rank days. It is to produce a **number correct on
+its own scale**, because that number gets multiplied by costs and compared
+against a threshold.
 
-That distinction is the whole project.
+## The result, in one row-pair
 
-## The failure this repo is built around
+| model | BSS | ECE | **AUC** | lift @ top 1% | mean predicted | actual |
+|---|---|---|---|---|---|---|
+| climatology | −0.00001 | 7.9e-05 | 0.500 | 0.6× | 6.7e-04 | 6.2e-04 |
+| logistic + prior | −0.0197 | 1.2e-04 | 0.876 | 14.5× | 5.6e-04 | 6.2e-04 |
+| **gbm raw** | **−0.813** | 5.6e-03 | **0.903** | **15.1×** | **6.2e-03** | 6.2e-04 |
+| **gbm + prior** | **+0.0018** | 1.3e-04 | **0.903** | **15.1×** | **4.5e-04** | 6.2e-04 |
+| gbm + prior + isotonic | +0.0026 | 2.7e-04 | 0.900 | 14.8× | 3.2e-04 | 6.2e-04 |
 
-Fire records are **presence-only**. The federal database lists ignitions; no
-one records "Tuesday, nothing burned." So the negatives have to be constructed:
-every cell, every day. For Oʻahu at 1 km over 18 years that is **12.5 million
-cell-days** with roughly 8,500 ignitions — a base rate near 1-in-1,500.
+Look at the two bold rows. **Identical AUC. Identical lift. Identical
+ranking** — prior correction is monotonic, so it cannot reorder anything.
 
-Training on all 12.5M rows is impractical, so negatives get downsampled 100:1.
-**That inflates every predicted probability by roughly the sampling ratio.**
+One of them predicts **11× more ignitions than occur** and scores *negative*
+Brier skill. The other is usable.
 
-In the reference run, the uncorrected model:
+No discrimination metric can tell them apart. That is the argument of this
+repository: AUC is not uninformative, it is **blind to the axis that decides
+whether a model can be deployed**.
 
-- predicted **16× more ignitions than occurred**
-- scored a **Brier skill score of −1.44**, meaning *worse than predicting the
-  long-run average every single day and ignoring the weather entirely*
-- and still **ranked days correctly**, passing AUC and every other
-  ranking-based metric as healthy
+## Why presence-only sampling causes it
 
-That last point is why this matters. The standard evaluation toolkit does not
-catch this failure. Only comparing predicted probabilities against observed
-frequencies does.
+Fire records list ignitions; nobody records "Tuesday, nothing burned." So the
+negatives must be constructed — every cell, every day. Oʻahu at 1 km over 18
+years is **12.5M cell-days** with 7,751 ignitions.
 
-### What it looks like at the decision layer
+Training on all of it is impractical, so negatives are downsampled 100:1.
+**That inflates every predicted probability by roughly the sampling ratio**,
+while leaving the ranking untouched.
+
+## What it costs at the decision layer
 
 Nobody decides anything about one square kilometre. A utility decides about a
-**circuit** spanning dozens of cells, where per-cell probabilities compound
-multiplicatively:
+**circuit** spanning ~159 cells, where per-cell probabilities compound:
 
-| probabilities | median day | p95 day | p99.9 day | days/yr over 20% |
+| probabilities | median day | p95 day | p99.9 day | **shutoff-days/yr over 20%** |
 |---|---|---|---|---|
-| uncorrected | 1.5% | 80.5% | 98.1% | **66.7** |
-| calibrated | 0.08% | 8.6% | 20.7% | **0.6** |
+| uncorrected | 36.0% | 98.2% | 100% | **259.5** |
+| calibrated | 3.0% | 25.0% | 61.6% | **27.1** |
 
-The uncorrected model recommends cutting power **67 days a year**, including
-in the rain. The calibrated one flags **less than one day a year**. Same model,
-same features, same ranking — a 16× per-cell error becomes a **107× difference
-in operational burden**.
+The uncorrected model — *the one with the same AUC of 0.903* — would order a
+circuit de-energized **260 days a year**. The calibrated one, 27.
 
 ![threshold](outputs/threshold.png)
 
-Sweeping the threshold turns this into a policy question rather than a
-technical one. A threshold *t* is rational when a fire costs at least
-(1−*t*)/*t* times what a shutoff costs, so reporting the **implied cost ratio**
-lets a regulator argue about the cost assumption instead of the arithmetic.
+Sweeping the threshold makes this a policy question rather than a technical
+one. A threshold *t* is rational when a fire costs at least (1−*t*)/*t* times
+what a shutoff costs, so reporting the **implied cost ratio** lets a regulator
+argue about the cost assumption instead of the arithmetic:
 
----
+| threshold | shutoff-days /circuit/yr | % ignitions covered | implied cost ratio |
+|---|---|---|---|
+| 2% | 224.0 | 93.3% | 49× |
+| 5% | 132.8 | 72.2% | 19× |
+| 10% | 72.0 | 50.5% | 9× |
+| 20% | 27.1 | 23.7% | 4× |
+| 33% | 8.9 | 10.2% | 2× |
+
+## On the small Brier skill score
+
+BSS of 0.0018 looks like failure until you notice the base rate is 6.2e-04.
+When 99.94% of cell-days are zeros, the Brier score is dominated by
+irreducible variance and almost nothing moves it far. Meanwhile the same model
+reaches **AUC 0.903** and concentrates **15× the base rate** of ignitions into
+its top 1% of cell-days.
+
+Both facts are true: the model discriminates well *and* its probabilities are
+correctly scaled. BSS is simply a blunt instrument at this prevalence. On the
+synthetic path, where an oracle is computable, this pipeline captures **64% of
+achievable skill** — which is what calibrated the intuition that a BSS near
+0.002 here is a real result rather than a null one.
+
+Raising capacity made it worse (0.0018 → 0.0005 → 0.0004 at 150 → 400 → 800
+trees), so this is a ceiling imposed by the features, not underfitting.
+
+## Ignition on Oʻahu is spatial before it is meteorological
+
+An early real-data run scored **BSS ≈ 0** with weather features alone. The
+diagnosis:
+
+- **64% of cells never record an ignition**; the top 5% carry **57%** of them;
+  one cell holds 221
+- seasonality is comparatively weak — 4.5× peak-to-trough by month
+
+Weather at 9 km cannot express that. Every one of the ~76 cells inside one
+reanalysis box shares an identical series, so the model was structurally
+unable to tell a roadside hotspot from the ridge beside it.
+
+Adding a **spatial climatology** feature — per-cell historical ignition rate,
+empirical-Bayes smoothed, computed from **training years only** — supplied the
+missing axis and moved BSS from −0.0002 to +0.0018. It is not leakage: it is
+the map an operator already has on day one, not information from the future.
+
+That finding is itself the headline recommendation. Hawaii's ignitions are
+overwhelmingly human-caused, so *where people are* outweighs *what the weather
+is doing* — and the federal record cannot say which ignitions involved utility
+equipment at all (see [FINDINGS.md](FINDINGS.md)).
 
 ## What the repo does about it
 
@@ -88,12 +137,19 @@ lets a regulator argue about the cost assumption instead of the arithmetic.
 4. **Forward-chaining temporal splits.** Never a random split — fire occurrence
    is spatially and temporally autocorrelated, and a random split leaks future
    weather into training.
-5. **Brier, Brier Skill Score, and ECE.** ROC-AUC is omitted deliberately: at
-   this base rate it is close to meaningless and flatters every model.
-6. **A synthetic path with known ground truth**, which makes it possible to
+5. **Discrimination and calibration reported side by side.** AUC, PR-AUC and
+   top-1% lift measure whether the model orders days correctly; BSS and ECE
+   measure whether the numbers are on the right scale. Reporting only the
+   first set hides the failure this repo is about; reporting only the second
+   makes a working model look like a null result. Both appear in
+   `outputs/results.csv`.
+6. **Spatial climatology from training years only** — per-cell historical
+   ignition rate, empirical-Bayes smoothed, plus a neighbourhood average so
+   quiet cells inherit risk from busy neighbours.
+7. **A synthetic path with known ground truth**, which makes it possible to
    score an *oracle* and report what fraction of achievable skill was captured
-   — because a Brier skill score of 0.008 is meaningless until you know the
-   ceiling is 0.012.
+   — the only way to know whether a small BSS is a weak model or a hard
+   problem.
 
 ---
 
@@ -223,6 +279,13 @@ constant-valued forecasts.
   bounds with the right shape for threshold reasoning, not calibrated
   circuit-level forecasts.
 - **Cannot be validated after 2020**, for the reporting reasons above.
+- **Spatial climatology encodes historical reporting, not just risk.** The
+  per-cell rate feature learns where fires were *recorded*, which partly
+  reflects where agencies patrol and report. It is computed on training years
+  only, so it is not leakage, but it would carry any systematic reporting bias
+  forward.
+- **Brier skill is small in absolute terms** (0.0018) because the base rate is
+  6.2e-04. Discrimination metrics are reported alongside it for that reason.
 
 ## Data
 
